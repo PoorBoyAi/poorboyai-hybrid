@@ -32,6 +32,9 @@ import { PB_SYSTEM_CONTEXT } from "./facts";
 /** Cloud fallback model — the Firebase AI Logic default for SDK v13. */
 const CLOUD_MODEL = "gemini-3.5-flash";
 
+/** Max wait for a streamed answer to finish before giving up on it. */
+const STREAM_TIMEOUT_MS = 15_000;
+
 export type Lane = "on-device" | "cloud";
 
 export type NanoAvailability =
@@ -270,8 +273,6 @@ async function consume(
     }
   }
 
-  const { stream, response } = await model.generateContentStream(question);
-
   let text = "";
   let lane: Lane | undefined;
   const noteLane = (source: InferenceSource | undefined) => {
@@ -280,17 +281,48 @@ async function consume(
     callbacks.onLaneKnown?.(lane);
   };
 
-  for await (const chunk of stream) {
-    const piece = chunk.text();
-    if (piece) {
-      text += piece;
-      callbacks.onChunk(text);
+  // STREAM TIMEOUT: a stalled stream must never leave the UI sitting
+  // on the "Checking on-device…" spinner forever. The drain races a
+  // deadline; if the deadline wins we keep whatever text has already
+  // streamed (a partial answer beats an endless spinner) — and if
+  // nothing streamed at all, we throw so the caller can fall back or
+  // surface the try-again state.
+  const drain = (async () => {
+    const { stream, response } = await model.generateContentStream(question);
+    for await (const chunk of stream) {
+      const piece = chunk.text();
+      if (piece) {
+        text += piece;
+        callbacks.onChunk(text);
+      }
+      noteLane(chunk.inferenceSource);
     }
-    noteLane(chunk.inferenceSource);
+    return await response;
+  })();
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), STREAM_TIMEOUT_MS);
+  });
+  let finalResponse: Awaited<typeof drain> | undefined;
+  let timedOut = false;
+  try {
+    finalResponse = await Promise.race([drain, deadline]);
+    timedOut = finalResponse === undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+    // If the deadline won, the drain may still settle later — swallow
+    // a late failure so it never surfaces as an unhandled rejection.
+    drain.catch(() => {});
   }
 
-  const finalResponse = await response;
-  noteLane(finalResponse.inferenceSource);
+  if (timedOut && !text) {
+    throw new Error(
+      "That answer took too long to arrive — tap Ask to try again.",
+    );
+  }
+
+  if (finalResponse) noteLane(finalResponse.inferenceSource);
 
   let laneInferred = false;
   if (!lane) {
@@ -306,7 +338,7 @@ async function consume(
   const sources: SourceLink[] = [];
   try {
     const chunks =
-      finalResponse.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
+      finalResponse?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
     const seen = new Set<string>();
     for (const chunk of chunks) {
       const uri = chunk.web?.uri;
